@@ -11,6 +11,7 @@
  *   - Breadcrumb minimal (retour calendrier + compte)
  *   - Titre + date
  *   - CTA "Marquer publié" (raccourci vers section Publish)
+ *   - « Télécharger » vidéo finale + cover (SlotDownloadButton)
  *   - Menu actions (jobs, supprimer)
  *
  * Plus de badge statut, plus d'inline-edit MONTEUR/CM, plus de pattern badge
@@ -37,6 +38,7 @@ import { DropdownMenu } from "@/components/ui/DropdownMenu";
 import { toast } from "@/components/ui/Toast";
 import { dateFrLong, PARIS_TZ } from "@/lib/date/formatFr";
 import { SlotQuickEditButton } from "@/components/publications/SlotQuickEditButton";
+import { SlotDownloadButton } from "@/components/publications/SlotDownloadButton";
 import { StatusBadge } from "@/components/ui/molecules/StatusBadge";
 import { SlotStatusTimeline } from "@/components/ui/molecules/SlotStatusTimeline";
 import type { SlotStatus } from "@/types/calendar";
@@ -159,6 +161,10 @@ export function PublicationHeader({
         </div>
 
         <div className="flex items-center gap-2 flex-shrink-0">
+          {/* Vidéo finale + cover en direct, pré-cochées si prêtes. L'accès
+              au slot est revérifié par la route. */}
+          <SlotDownloadButton slotId={slot.id} />
+
           {/* Édition rapide (drawer) — admin only. */}
           {currentUserRole === "ADMIN" && (
             <SlotQuickEditButton slotId={slot.id} />
