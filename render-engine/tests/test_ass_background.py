@@ -117,8 +117,13 @@ class BackgroundBoxTest(unittest.TestCase):
         x0, y0 = int(box.group(4)), int(box.group(5))
         coords = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", box.group(7))]
         width, height = max(coords[0::2]), max(coords[1::2])
-        text_pos = [tuple(map(int, m.groups())) for m in (re.search(r"\\pos\((\d+),(\d+)\)", line) for line in lines if line.startswith("Dialogue: 1,")) if m]
+        # Position des lignes dans la mise en page (haut de boîte d'une ligne
+        # de base) : le \pos des événements est remonté de l'étai de ligne.
+        video = VideoInfo(width=1080, height=1920, duration=10.0)
+        block = build_layout(_words(), video_info=video, config=config, fonts_dir=FONTS_DIR)[0]
+        text_pos = [(line.center_x, line.y) for line in block.lines]
         self.assertEqual(len(text_pos), 2)
+        self.assertEqual(len([line for line in lines if line.startswith("Dialogue: 1,")]), 2)
         # Centred on the text, starts above the first line, ends below the second.
         self.assertAlmostEqual(x0 + width / 2, text_pos[0][0], delta=2)
         self.assertLess(y0, text_pos[0][1] + 20)

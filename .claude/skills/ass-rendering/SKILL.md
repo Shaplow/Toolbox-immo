@@ -27,8 +27,8 @@ It is **not** the same as the captions orchestration layer (jobs, RunPod, R2). F
 **`LayoutConfig`** (inside `RenderConfig.layout`):
 - `anchor`: `"bottom"` / `"center"` / `"top"` — where the block attaches
 - `max_lines`: 1–5 lines per block
-- `line_gap_ratio`: extra gap between lines as a ratio of ink height (default 0.22)
-- `line_height_mode`: `"fixed_box"` (default) or `"painted_gap"` — affects total block height
+- `line_gap_ratio`: extra gap between lines as a ratio of the base font's ink height (default 0.22) — the baseline pitch is constant, see « Line Spacing and Layout »
+- `line_height_mode`: accepted but not read by the layout (no effect)
 - `vertical_offset`: fractional offset from anchor (–0.5 → +0.5 of video height)
 - `safe_area`: per-side safe zone (ratios)
 
@@ -76,7 +76,7 @@ glow_intensity > shadow_blur > outline > nothing
 When **both** `glow_intensity > 0` **and** `shadow_blur > 0` are active on the same style, two separate Dialogue events are emitted (the two-layer system — see below).
 
 ### libass font size ≠ em (PIL ≠ libass)
-libass (like VSFilter) treats the ASS `Fontsize` as **usWinAscent + usWinDescent** (OS/2), not as the em: rendered em = `size × unitsPerEm / (winAscent + winDescent)` — ÷1.23 Libre Caslon Text, ÷1.30 Bebas Neue, ÷1.41 Playfair Display. With `\an8\pos(x,y)` the baseline sits at `y + size × winAscent / (winAscent + winDescent)`.
+libass (like VSFilter) treats the ASS `Fontsize` as **usWinAscent + usWinDescent** (OS/2), not as the em: rendered em = `size × unitsPerEm / (winAscent + winDescent)` — ÷1.23 Libre Caslon Text, ÷1.30 Bebas Neue, ÷1.41 Playfair Display. With `\an8\pos(x,y)` the baseline sits at `y + size × winAscent / (winAscent + winDescent)` of the **tallest** font on the line — which is why every line carries a strut (see « Line Spacing and Layout »).
 `layout.py` measures with PIL using the size as the em, so its widths are 1.2–1.4× too large: lines wrap earlier than "Largeur max" suggests (with auto safe area, ~65 % of the frame for Caslon). **Deliberately not fixed**: it would move the line breaks of every existing preset. Anything that must match the rendered pixels (e.g. the background box) goes through `libass_metrics.load_libass_face()`.
 
 ### `ScaledBorderAndShadow: yes`
@@ -142,33 +142,49 @@ Each word gets its own Dialogue event spanning from its start to the next word's
 
 ## Line Spacing and Layout
 
-### `line_gap_ratio`
-Additional vertical gap between lines, expressed as a ratio of **ink height**:
+### The rule: constant baseline-to-baseline pitch
+The distance between two baselines depends **only** on the base font and on `line_gap_ratio` — never on what a line contains. Computed once in `build_layout` (PIL scale, size = em):
 ```python
-gap = int(round(line_gap_ratio * _line_height_ink(font)))
+_, top, _, bottom = base_font.getbbox("Hg")
+line_gap   = ceil((bottom - top) * line_gap_ratio)
+line_pitch = bottom + line_gap                       # same for every line
+total_h    = n * bottom + (n - 1) * line_gap         # depends on the line count only
 ```
-A value of `0.0` means lines are packed tightly. `0.22` (default) adds ~22% of a line height as gap.
+`line.y` is the top of the box of a line set in the base font; the baseline of **every** line is at `line.y + libass ascender of the base font`. Two blocks with the same number of lines land on the same baselines.
 
-### `_line_height_ink` vs `_line_height_design`
-- `_line_height_ink(font)` — visual glyph height (`getbbox("Hg")`). Used for **line pitch** (gap calculation).
-- `_line_height_design(font)` — full ascent + descent. Used for **total block height** calculation so that `\an8`-anchored blocks don't push the last line outside the safe area on 3+ line blocks.
+> **Never** make `line.y`, the pitch or the block height depend on the highlight font (its descent, its ascent, its size). That was the long-standing bug: the pitch took four values on one video (106 / 110 / 155 / 159 px in 4K) depending on which line carried a highlighted word.
 
-> **Gotcha**: using ink height for block total height underestimates it and causes the bottom of tall blocks to clip outside the safe area.
+### The line strut (`LineStrut`, `ass_writer.py`)
+With `\an8\pos(x, y)` libass puts the **top of the line box** at `y`; the baseline is at `y + the largest ascender among the fonts on the line`. A taller highlight font, a glyph taken from a system font, or a word shown alone (word_pop) therefore moved the baseline.
+
+Every text line now starts with a strut: an invisible, zero-width character in the base font, at a size whose ascender exceeds any font on the line:
+```
+{\an8\pos(x, line.y - shift)\rBase\fs<S>\fscx0\fsp0\bord0\shad0\alpha&HFF&}H{\r<effects>}…text…
+```
+- libass scales a face so that ascent + descent = size, so no font — fallback included — has an ascender larger than its size. `S` is chosen so that the strut's ascender is ≥ 1.25 × the largest font size of the file.
+- `shift = (S − base size) × ascender share of the base font` (`libass_metrics.libass_ascent`). The baseline lands exactly where a plain base-font line lands: blocks without highlight are pixel-identical to the pre-strut output.
+- All four presets go through `_line_open()`. A new way of emitting text lines must too — never write `\an8\pos` by hand.
+- `\r` after the strut returns to the **event's** style (Base, or Highlight/Highlight2 for word_pop events).
+- The background box takes its baseline from the same place (`line.y + Base ascender`).
+
+Guard: `tests/test_ass_line_pitch.py` renders real frames through libass and measures the baselines (highlight on either line, 3 lines, second highlight style, every anchor, every preset, glyph from a system font, background box). It needs an ffmpeg with the `subtitles` filter: `$FFMPEG_LIBASS`, `ffmpeg` on PATH, or Homebrew's ffmpeg-full; it is skipped otherwise. To run it in the production image: `docker run --rm --platform linux/amd64 -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/render-engine":/work:ro -w /work --entrypoint python kodexfr/toolbox-render:vNN -m unittest tests.test_ass_line_pitch`.
+
+### `line_gap_ratio`
+Extra gap between lines as a ratio of the base font's **ink height** (`getbbox("Hg")`). `0.0` packs the lines (descenders of one line touch the ascenders of the next); `0.22` is the default. The UI shows `1 + line_gap` as « Interligne ». With a tall script highlight font, tails can reach the line below: that is the slider's job, not the layout's.
 
 ### `vertical_offset`
 Applied after anchor positioning as a fraction of video height. Positive = down, negative = up. Useful for nudging captions slightly without touching the safe area.
 
 ### `line_height_mode`
-- `"fixed_box"` (default): total block height uses design height per line. Stable for multi-line.
-- `"painted_gap"`: uses ink height, producing tighter stacking. Can clip on tall fonts.
+Accepted by the API and stored, but **not read** by the layout (no effect).
 
 ## Common Bug Patterns
 
 | Symptom | Likely cause | Where to look |
 |---|---|---|
 | Shadow missing on highlighted words | `_hl_style_with_shadow()` not inheriting from base | `ass_writer.py` — shadow check |
-| Lines jump vertically on reveal/appear | `\an` inside `\r` reset or future word placeholder using wrong size | `_base_words_text`, `_base_words_text_appear` |
-| Last line clips outside safe area on 3+ line block | Block height calculated with ink height instead of design height | `layout.py` — `_line_height_design` |
+| Lines jump vertically on reveal/appear | `\an` inside `\r` reset, or a text line emitted without the strut | `_line_open()` — every text line must start with it |
+| Line spacing differs from one block to the next | Something made `line.y` / the pitch depend on the line's content (highlight font, fallback glyph) | `layout.py` (`line_pitch`), `LineStrut` in `ass_writer.py`; run `tests/test_ass_line_pitch.py` |
 | Shadow appears but immediately disappears on appear preset | `\t(\4a)` libass reliability issue — `\4a` is being animated | Must use static `\4a` masking in separate Dialogue events |
 | Glow and soft shadow both present but only one shows | Both effects competing for `\bord` slot — two-layer mode not triggered | `_needs_two_layers()` condition in `ass_writer.py` |
 | Reveal letters appearing at wrong time | `block_start` reference point wrong in `_animated_line_text` | `word.start - block_start` must use block's first word start |
@@ -186,6 +202,6 @@ Applied after anchor positioning as a fraction of video height. Positive = down,
 
 3. **Check two-layer mode**: if both glow and blur are set, confirm `use_two_layers` is `True` and two Dialogue events appear per line in the file.
 
-4. **Line height debug**: add a temporary `print(line.y, block_height, ink_h, design_h)` in `layout.py` to confirm which height is used for the anchor calculation.
+4. **Line spacing debug**: do not reason on the `.ass` alone — libass decides where the baseline falls. Render a frame and measure it, as `tests/test_ass_line_pitch.py` does (base words in pure red without descenders: the bottom of the red ink is the baseline).
 
 5. **Animation timing**: dump the raw `.ass` event list and verify start/end times are in centiseconds (`H:MM:SS.cc` format, not milliseconds).

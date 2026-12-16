@@ -8,7 +8,7 @@ from typing import Optional
 
 from .fonts import resolve_font_path
 from .layout import PositionedLine, SubtitleBlock
-from .libass_metrics import LibassFace, font_codepoints, load_libass_face
+from .libass_metrics import LibassFace, font_codepoints, libass_ascent, load_libass_face
 from .models import BACKGROUND_REFERENCE_HEIGHT, RenderConfig, StyleConfig
 from .probe import VideoInfo
 
@@ -187,6 +187,60 @@ def _build_glyph_fallback(
     if not covered:
         return None
     return GlyphFallback(covered=covered, enter=_font_tags(*base), leave=leave)
+
+
+# ── Étai de ligne ─────────────────────────────────────────────────────────────
+# Avec \an8\pos(x, y), libass pose le HAUT de la boîte de ligne à y : la ligne
+# de base tombe à y + la plus grande ascendante des polices présentes sur la
+# ligne. Un mot surligné dans une police plus haute, un glyphe pris dans une
+# police système ou un mot affiché seul (word_pop) déplaçaient donc la ligne de
+# base, et l'interligne changeait d'un bloc à l'autre.
+#
+# L'étai est un caractère invisible et de largeur nulle (\fscx0), dans la
+# police de base, à une taille dont l'ascendante dépasse celle de toute police
+# de la ligne : c'est lui, et lui seul, qui fixe l'ascendante de CHAQUE ligne.
+# On remonte \pos de la différence, et la ligne de base tombe toujours à
+# line.y + ascendante de la base — exactement là où tombe une ligne sans
+# surlignage. Rien à savoir du contenu de la ligne.
+
+_STRUT_CHAR = "H"
+# libass met une police à l'échelle pour que ascendante + descendante = taille :
+# aucune police, même de repli, n'a une ascendante plus grande que sa taille.
+# Il suffit donc que l'ascendante de l'étai dépasse la plus grande taille en
+# jeu ; la marge couvre les arrondis et une police de base mal lue.
+_STRUT_MARGIN = 1.25
+# Plancher de la part d'ascendante : borne la taille de l'étai si la police de
+# base annonce des métriques absurdes.
+_STRUT_MIN_ASCENT_SHARE = 0.4
+
+
+@dataclass(frozen=True)
+class LineStrut:
+    tags: str     # tags du caractère-étai (police de base, taille, largeur nulle, invisible)
+    shift: float  # px à retrancher de line.y dans \pos : ascendante étai − ascendante base
+
+
+def _build_strut(base_font: str, base_size: int, sizes: list[int], fonts_dir: str | Path | None) -> LineStrut:
+    """`sizes` : toutes les tailles de police des Styles du fichier."""
+    share = libass_ascent(base_font, base_size, fonts_dir) / base_size if base_size > 0 else 1.0
+    strut_size = max(
+        base_size,
+        math.ceil(_STRUT_MARGIN * max([base_size, *sizes]) / max(share, _STRUT_MIN_ASCENT_SHARE)),
+    )
+    return LineStrut(
+        # \rBase : la police de base même dans un événement de style Highlight.
+        tags=rf"\rBase\fs{strut_size}\fscx0\fsp0\bord0\shad0\alpha&HFF&",
+        shift=(strut_size - base_size) * share,
+    )
+
+
+def _line_open(x: int, y: int, effect_tags: str, strut: LineStrut) -> str:
+    """Début du texte d'une ligne : position, étai, puis retour au style de
+    l'événement (\\r) avec ses effets. `y` est line.y."""
+    return (
+        "{" + rf"\an8\pos({x},{_fmt_num(y - strut.shift)}){strut.tags}" + "}" + _STRUT_CHAR
+        + "{" + rf"\r{effect_tags}" + "}"
+    )
 
 
 def _clean_keyword(word: str) -> str:
@@ -444,12 +498,6 @@ def _style_effect_tags(style) -> str:
     return tags
 
 
-def _animation_tag(preset: str, x: int, y: int, style, align: int = 8) -> str:
-    effect_tags = _style_effect_tags(style)
-    # Only 'none' remains in the static branch — word_pop/appear/reveal use animated paths
-    return rf"\an{align}\pos({x},{y}){effect_tags}"
-
-
 def _animated_line_text(
     line_words,
     block_start: float,
@@ -555,6 +603,7 @@ def _write_word_pop_events(
     config: RenderConfig,
     use_two_layers: bool,
     layers_to_emit: list[int],
+    strut: LineStrut,
     layer_base: int = 0,
     glyphs: GlyphFallback | None = None,
 ) -> None:
@@ -593,14 +642,14 @@ def _write_word_pop_events(
                 eff_s = _style_for_layer(hl_style, lyr) if use_two_layers else hl_style
                 etags = _style_effect_tags(eff_s)
                 wtext = _hl_text(_apply_transform(word.word, hl_style.text_transform), sname, glyphs)
-                tag = rf"\an8\pos({line.center_x},{line.y}){etags}"
-                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},{sname},,0,0,0,,{{{tag}}}{wtext}")
+                opening = _line_open(line.center_x, line.y, etags, strut)
+                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},{sname},,0,0,0,,{opening}{wtext}")
             else:
                 eff_base = _style_for_layer(config.base_style, lyr) if use_two_layers else config.base_style
                 etags = _style_effect_tags(eff_base)
                 wtext = _escape_ass_text(_apply_transform(word.word, config.base_style.text_transform))
-                tag = rf"\an8\pos({line.center_x},{line.y}){etags}"
-                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},Base,,0,0,0,,{{{tag}}}{wtext}")
+                opening = _line_open(line.center_x, line.y, etags, strut)
+                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},Base,,0,0,0,,{opening}{wtext}")
 
 
 # Minimum centiseconds the last step (= last word fully visible) must stay on screen.
@@ -676,7 +725,7 @@ def _compute_step_pairs(
     return pairs
 
 
-def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: RenderConfig, block_end_cs: int, use_two_layers: bool = False, layers_to_emit: list[int] | None = None, layer_base: int = 0, glyphs: GlyphFallback | None = None):
+def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: RenderConfig, block_end_cs: int, strut: LineStrut, use_two_layers: bool = False, layers_to_emit: list[int] | None = None, layer_base: int = 0, glyphs: GlyphFallback | None = None):
     """Word-pop appear — same multi-line structure as reveal mode.
     Supports two-layer rendering (layers_to_emit=[0,1]) so that shadow-blur
     halo (Layer 0) and glow (Layer 1) are emitted as separate Dialogue events,
@@ -711,8 +760,8 @@ def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: 
                     text = _base_words_text_appear(line.words, cur_wi, config, fade_in=True, layer=lyr_key, glyphs=glyphs)
                 else:
                     text = _base_words_text_appear(line.words, -1, config, layer=lyr_key, glyphs=glyphs)
-                tag = _animation_tag("appear", line.center_x, line.y, eff_base, align=8)
-                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},Base,,0,0,0,,{{{tag}}}{text}")
+                opening = _line_open(line.center_x, line.y, _style_effect_tags(eff_base), strut)
+                content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},Base,,0,0,0,,{opening}{text}")
 
 
 # ── Background box ────────────────────────────────────────────────────────────
@@ -769,9 +818,9 @@ def _measure_line_for_box(
     spaces (spaces stay Base after the \\r resets). libass centres this
     advance box, which includes the letter spacing added after the LAST glyph
     too: that trailing spacing is returned so the box can drop it on the right.
-    Vertical: with \\an8, libass places the baseline at line.y + the largest
-    line ascender of the fonts in the line; the ink spans the reference glyphs
-    of those fonts."""
+    Vertical: the strut pins the baseline of every line at line.y + the line
+    ascender of the Base font (cf. LineStrut); the ink spans the reference
+    glyphs of the fonts in the line."""
     if not line.words:
         return None
     base_face = faces["Base"]
@@ -786,7 +835,7 @@ def _measure_line_for_box(
         width += face.advance(_apply_transform(word.word, face.text_transform))
         if face not in line_faces:
             line_faces.append(face)
-    baseline = line.y + max(f.ascent for f in line_faces)
+    baseline = line.y + base_face.ascent
     extents = [f.ink_extent() for f in line_faces]
     ink_top = baseline + min(top for top, _ in extents)
     ink_bottom = baseline + max(bottom for _, bottom in extents)
@@ -861,8 +910,11 @@ def write_ass_file(
     video_info: VideoInfo,
     fonts_dir: str | Path | None = None,
 ) -> Path:
-    """`fonts_dir` is required only when config.background is enabled: the box
-    is measured from the font files at libass's scale."""
+    """`fonts_dir` is required when config.background is enabled: the box is
+    measured from the font files at libass's scale. It should always be given:
+    the line strut reads the base font's ascender from it (a typical value is
+    assumed otherwise — the line pitch stays constant, the block may sit a few
+    px off)."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     background_on = config.background.enabled
@@ -974,6 +1026,8 @@ def write_ass_file(
     glyphs = _build_glyph_fallback(
         fonts_dir, (base_font, base_size, base_style.bold, base_style.italic), hl_fonts,
     )
+    # Étai : fixe la ligne de base de chaque ligne, cf. LineStrut.
+    strut = _build_strut(base_font, base_size, [size for _font, size, _b, _i in hl_fonts.values()], fonts_dir)
 
     # Strip trailing punctuation from displayed words if requested.
     # Width measurement in layout.py is already done at this point, so the tiny
@@ -1068,13 +1122,13 @@ def write_ass_file(
 
         if word_pop:
             # ── Word-pop: one word visible at a time, instant switch ──────────
-            _write_word_pop_events(content, effective_block, config, use_two_layers, layers_to_emit, layer_base, glyphs)
+            _write_word_pop_events(content, effective_block, config, use_two_layers, layers_to_emit, strut, layer_base, glyphs)
         elif animated:
             if preset == "appear":
                 # ── Appear: one Dialogue per line per word-step ───────────────
                 # Per-step events allow static \4a masking for future words so
                 # libass \t(\4a) issues are bypassed entirely.
-                _write_appear_base_events(content, effective_block, config, block_end_cs, use_two_layers, layers_to_emit, layer_base, glyphs)
+                _write_appear_base_events(content, effective_block, config, block_end_cs, strut, use_two_layers, layers_to_emit, layer_base, glyphs)
             else:
                 # ── Reveal: letter-by-letter via \t() in one Dialogue per line ─
                 center_x = video_info.width // 2
@@ -1084,10 +1138,9 @@ def write_ass_file(
                     for line in effective_block.lines:
                         if not line.words:
                             continue
-                        effect_tags = _style_effect_tags(eff_base)
-                        tag = rf"\an8\pos({center_x},{line.y}){effect_tags}"
+                        opening = _line_open(center_x, line.y, _style_effect_tags(eff_base), strut)
                         text = _animated_line_text(line.words, block.start, config, preset, layer=lyr_key, glyphs=glyphs)
-                        content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{{{tag}}}{text}")
+                        content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{opening}{text}")
         else:
             # ── Static (none) — one event per line ───────────────────────────
             for lyr in layers_to_emit:
@@ -1095,8 +1148,8 @@ def write_ass_file(
                 eff_base = _style_for_layer(config.base_style, lyr) if use_two_layers else config.base_style
                 for line in effective_block.lines:
                     text = _base_words_text(line.words, config, layer=lyr_key, glyphs=glyphs)
-                    tag = _animation_tag(preset, line.center_x, line.y, eff_base, align=8)
-                    content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{{{tag}}}{text}")
+                    opening = _line_open(line.center_x, line.y, _style_effect_tags(eff_base), strut)
+                    content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{opening}{text}")
 
     output_path.write_text("\n".join(content), encoding="utf-8")
     return output_path

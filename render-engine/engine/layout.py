@@ -62,23 +62,6 @@ def _text_advance(font, text: str) -> int:
     return max(0, int(round(font.getlength(text))))
 
 
-def _line_height_ink(font) -> int:
-    """Tight visual (ink) height — used for the PITCH between consecutive lines.
-    This matches the visual gap the user sees between rendered glyphs."""
-    _, top, _, bottom = font.getbbox("Hg")
-    return max(1, bottom - top)
-
-
-def _line_height_design(font) -> int:
-    """Full font design-space height (ascent + descent) — used to compute the
-    TOTAL BLOCK HEIGHT for safe-area positioning.
-    libass anchors \\an8 at the top of the design ascent, so the block occupies
-    design_height per line; using ink height underestimates this and pushes the
-    last line outside the safe area for 3+ line blocks."""
-    ascent, descent = font.getmetrics()
-    return max(1, ascent + descent)
-
-
 def _should_split_block(prev_word: WordTimestamp, next_word: WordTimestamp, max_duration: float, pause_threshold: float, current_start: float) -> bool:
     # caption_index boundaries are hard split points: each caption corresponds to
     # a complete phrase as segmented by the web editor.  Natural signals (pauses,
@@ -193,11 +176,27 @@ def build_layout(
     usable_width = video_info.width - safe_left - safe_right
     max_text_width = max(120, min(usable_width, int(video_info.width * config.layout.max_width_ratio)))
 
-    # ── Font metrics ──────────────────────────────────────────────────────────
+    # ── Interligne ────────────────────────────────────────────────────────────
+    # L'écart entre deux lignes de base est CONSTANT : il ne dépend que de la
+    # police de base et du réglage « Interligne », jamais de ce que la ligne
+    # contient. Un mot surligné dans une police plus grande ne pousse donc ni
+    # la ligne suivante ni le bloc — sinon l'écart change d'un bloc à l'autre
+    # (106 / 110 / 155 / 159 px mesurés sur une même vidéo 4K).
+    #
+    # line.y est le haut de la boîte d'une ligne en police de base : la ligne
+    # de base tombe à line.y + ascendante libass de la base, pour toutes les
+    # lignes. C'est ass_writer qui l'impose à libass (étai, cf. LineStrut).
+    #
+    # Les mesures sont à l'échelle PIL (taille = em), pas à celle de libass :
+    # historique, gardé tel quel pour que les blocs sans surlignage des presets
+    # existants ne bougent pas d'un pixel.
     _, bbox_top, _, bbox_bottom = base_font.getbbox("Hg")
-    ink_height = bbox_bottom - bbox_top       # visible height of one base line
-    line_gap   = int(math.ceil(ink_height * config.layout.line_gap_ratio))
-    line_height = ink_height
+    ink_height = bbox_bottom - bbox_top       # encre d'une ligne de base, jambages compris
+    line_gap = int(math.ceil(ink_height * config.layout.line_gap_ratio))
+    # Haut de boîte → bas des jambages de la base (sans l'interlignage interne
+    # de la police, qui rendrait le réglage sans effet autour de 0).
+    line_extent = bbox_bottom
+    line_pitch = line_extent + line_gap
 
     # Case transform for accurate width measurement
     def _make_transform(tt: str):
@@ -222,29 +221,6 @@ def build_layout(
             fonts_dir,
         )
 
-    # Baseline correction: \an7 anchors TOP of design space at Y.
-    # Different font sizes have different ascents — align all baselines to base.
-    base_ascent, base_descent = base_font.getmetrics()
-    hl_ascent,   hl_descent   = hl_font.getmetrics()
-    hl2_ascent   = hl2_font.getmetrics()[0] if hl2_font is not None else base_ascent
-    hl2_descent  = hl2_font.getmetrics()[1] if hl2_font is not None else base_descent
-
-    # y_offset for each font: how many pixels to ADD to line_y so the baseline aligns.
-    hl_y_offset  = base_ascent - hl_ascent
-    hl2_y_offset = base_ascent - hl2_ascent
-
-    # Ink descent below the shared baseline (baseline = line_y + base_ascent).
-    # ink_descent = getbbox("Hg")[3] − ascent  (tight, no internal leading).
-    # Using design-space `getmetrics()` descent would bake in font internal leading
-    # as a fixed invisible floor, making line_gap_ratio have no visual effect at 0.
-    base_ink_descent = base_font.getbbox("Hg")[3] - base_ascent
-    hl_ink_descent   = hl_font.getbbox("Hg")[3] - hl_ascent
-    hl2_ink_descent  = (hl2_font.getbbox("Hg")[3] - hl2_ascent) if hl2_font is not None else base_ink_descent
-
-    # (kept for reference — no longer used for per-line spacing)
-    max_bottom = base_ascent + base_descent
-    pitch = max_bottom + line_gap
-
     keywords = {re.sub(r"[^\wÀ-ÿ]", "", item.lower()) for item in config.highlight.keywords if item.strip()}
 
     def _highlight_group(word: WordTimestamp) -> int | None:
@@ -264,18 +240,6 @@ def build_layout(
         return base_font, base_transform, None
 
     space_w = _text_advance(base_font, " ")
-
-    # Baseline correction for per-word \an7 positioning.
-    # \an7 anchors the TOP of the font's design space at Y. Fonts of different
-    # sizes have different ascents, so without correction a highlight word (larger
-    # font, smaller ascent ratio) would appear with its baseline higher than base.
-    # Adding (base_ascent - font_ascent) to each word's Y aligns all baselines.
-
-    def _word_y_offset(word: WordTimestamp) -> int:
-        group = _highlight_group(word)
-        if group is not None:
-            return hl2_y_offset if (group >= 1 and hl2_font is not None) else hl_y_offset
-        return 0
 
     def _measure_line_width(words_on_line: list[WordTimestamp]) -> int:
         """Measure line width using base font advance width for all words.
@@ -304,24 +268,9 @@ def build_layout(
             line_texts = [" ".join(_word_render_info(item)[1](item.word) for item in line_words) for line_words in line_word_groups]
             n = len(line_word_groups)
 
-            # Per-line max ink descent below the shared baseline.
-            # All fonts align to baseline = line_y + base_ascent (via _word_y_offset).
-            # Visual bottom of a line = line_y + base_ascent + max_ink_desc.
-            # y_cursor += base_ascent + max_ink_desc + line_gap
-            # → visual gap (ink bottom ↔ next ink top) = line_gap exactly, always.
-            line_max_ink_desc: list[int] = []
-            for _lw in line_word_groups:
-                mid = base_ink_descent
-                for _w in _lw:
-                    _g = _highlight_group(_w)
-                    if _g is not None:
-                        if _g >= 1 and hl2_font is not None:
-                            mid = max(mid, hl2_ink_descent)
-                        else:
-                            mid = max(mid, hl_ink_descent)
-                line_max_ink_desc.append(mid)
-
-            total_h = n * base_ascent + sum(line_max_ink_desc) + max(0, n - 1) * line_gap
+            # Hauteur du bloc : ne dépend que du nombre de lignes, donc deux
+            # blocs de n lignes tombent sur les mêmes lignes de base.
+            total_h = n * line_extent + max(0, n - 1) * line_gap
             vertical_shift = int(video_info.height * config.layout.vertical_offset)
 
             if config.layout.anchor == "top":
@@ -337,10 +286,10 @@ def build_layout(
             line_objects: list[PositionedLine] = []
             y_cursor = start_y
 
-            for line_index, (line_words, max_ink_desc) in enumerate(zip(line_word_groups, line_max_ink_desc)):
+            for line_index, line_words in enumerate(line_word_groups):
                 line_text = line_texts[line_index]
                 line_y = y_cursor
-                y_cursor += base_ascent + max_ink_desc + line_gap
+                y_cursor += line_pitch
 
                 # Line width uses actual per-word advance widths (same as libass).
                 actual_line_width = (
@@ -361,7 +310,7 @@ def build_layout(
                             end=word.end,
                             x=cursor_x,
                             center_x=cursor_x + word_adv // 2,
-                            y=line_y + _word_y_offset(word),
+                            y=line_y,
                             highlight=word.highlight,
                             highlight_group=getattr(word, 'highlight_group', 0),
                         )

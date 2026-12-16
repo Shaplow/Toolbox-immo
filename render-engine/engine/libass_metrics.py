@@ -154,6 +154,22 @@ def font_vertical_metrics(font_path: str) -> tuple[int, int, int] | None:
     return None
 
 
+def libass_ascent(font_name: str, ass_size: float, fonts_dir: str | Path | None) -> float:
+    """libass line ascender of ``font_name`` at ASS size ``ass_size``: with
+    ``\\an8\\pos(x, y)`` the baseline of a line set in this font is at
+    ``y + libass_ascent``. Always <= ``ass_size``, whatever the font, since
+    libass scales a face so that ascent + descent = size.
+
+    Typical share of the size when the font file is unknown (no fonts_dir, or
+    a font libass will take from the system)."""
+    font_path = resolve_font_path(font_name, fonts_dir) if fonts_dir is not None else None
+    metrics = font_vertical_metrics(str(font_path)) if font_path is not None else None
+    if metrics is None:
+        return ass_size * _FALLBACK_ASCENT_SHARE
+    _upm, ascent_units, descent_units = metrics
+    return ass_size * ascent_units / (ascent_units + descent_units)
+
+
 @lru_cache(maxsize=32)
 def _measure_font(font_path: str):
     return ImageFont.truetype(font_path, size=_MEASURE_PX)
