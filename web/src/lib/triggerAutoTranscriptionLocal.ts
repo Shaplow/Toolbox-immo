@@ -16,13 +16,12 @@ import { findCaptionPromptForCorrection } from "@/lib/captionPromptStore";
 import { normalizeCaptionAutoHighlight } from "@/lib/captionPrompt";
 import { notifyUser } from "@/lib/sseStore";
 import {
-  AUTO_HIGHLIGHT_GROUPS,
   correctWithClaude,
   correctWithGPT,
+  resolveHighlightGroupPolicy,
   secondsToSrtTimestamp,
   validateCorrectedCaptions,
 } from "@/lib/captionCorrector";
-import { parseHighlightedCaptions } from "@/lib/srt";
 import {
   resolveZone,
   resolveSlotExcludeZones,
@@ -274,15 +273,7 @@ export async function triggerAutoTranscriptionLocal(
           text: seg.text,
         }));
 
-        const existingHighlights = new Set(
-          Array.from(parseHighlightedCaptions(sourceCaptions).highlighted.values()),
-        );
-        const allowedHighlightGroups = new Set(existingHighlights);
-        if (autoHighlight.enabled) {
-          for (const group of AUTO_HIGHLIGHT_GROUPS[autoHighlight.mode]) {
-            allowedHighlightGroups.add(group);
-          }
-        }
+        const highlightPolicy = resolveHighlightGroupPolicy(sourceCaptions, autoHighlight);
 
         const signal = AbortSignal.timeout(60_000);
         const rawCorrected =
@@ -293,7 +284,7 @@ export async function triggerAutoTranscriptionLocal(
         const { captions: cleanCaptions, highlighted: highlightedEntries } = validateCorrectedCaptions(
           sourceCaptions,
           rawCorrected,
-          allowedHighlightGroups,
+          highlightPolicy,
         );
 
         // validateCorrectedCaptions internally strips <N>…</N> markers and returns

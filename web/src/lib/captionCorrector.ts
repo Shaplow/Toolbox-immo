@@ -62,14 +62,19 @@ function buildAutoHighlightPrompt(config: CaptionPromptAutoHighlight): string {
   const prompt =
     config.prompt ||
     "Ajoute des highlights uniquement quand cela améliore la lisibilité, en restant parcimonieux.";
+  // La numérotation des balises commence à 0 alors que l'UI (et les prompts
+  // écrits à la main) parlent de « Highlight 1 » / « HL1 » : sans cette
+  // correspondance explicite, le modèle traduit « highlight 1 » par {HL:1}.
+  const numbering =
+    "- Numérotation des balises : « Highlight 1 » (HL1) s'écrit {HL:0}, « Highlight 2 » (HL2) s'écrit {HL:1}.";
   const modeRules =
     config.mode === "highlight1"
-      ? "- Utilise uniquement les balises {HL:0}mot{/HL:0}."
+      ? "- Utilise uniquement les balises {HL:0}mot{/HL:0}. N'écris jamais {HL:1}, même si la consigne parle de « highlight 1 »."
       : config.mode === "highlight2"
-        ? "- Utilise uniquement les balises {HL:1}mot{/HL:1}."
+        ? "- Utilise uniquement les balises {HL:1}mot{/HL:1}. N'écris jamais {HL:0} ni {HL:2}."
         : "- Utilise {HL:0}mot{/HL:0} pour le highlight principal et {HL:1}mot{/HL:1} pour un accent secondaire.";
 
-  return `OPTION AUTO-HIGHLIGHT\n${prompt}\n\nRÈGLES AUTO-HIGHLIGHT :\n${modeRules}\n- Entoure un seul mot/token à la fois avec une paire complète de balises.\n- Si plusieurs mots consécutifs doivent être surlignés, répète les balises sur chaque mot.\n- N'utilise jamais d'autres balises que les balises HL autorisées.\n- Si aucun highlight n'est pertinent, n'en ajoute pas.`;
+  return `OPTION AUTO-HIGHLIGHT\n${prompt}\n\nRÈGLES AUTO-HIGHLIGHT :\n${numbering}\n${modeRules}\n- Entoure un seul mot/token à la fois avec une paire complète de balises.\n- Si plusieurs mots consécutifs doivent être surlignés, répète les balises sur chaque mot.\n- N'utilise jamais d'autres balises que les balises HL autorisées.\n- Si aucun highlight n'est pertinent, n'en ajoute pas.`;
 }
 
 function buildSystemPrompt(
@@ -207,10 +212,31 @@ function srtToSeconds(ts: string): number {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
 }
 
+export type HighlightGroupPolicy = {
+  /** Groupes acceptés tels quels : ceux déjà présents dans la source + ceux du mode auto. */
+  allowed: Set<number>;
+  /**
+   * Groupe vers lequel ramener un groupe non autorisé, quand le mode auto n'en
+   * autorise qu'un seul (highlight1 → 0, highlight2 → 1). `null` = on retire
+   * le highlight non autorisé.
+   */
+  fallback: number | null;
+};
+
+export function resolveHighlightGroupPolicy(
+  source: Caption[],
+  autoHighlight: CaptionPromptAutoHighlight,
+): HighlightGroupPolicy {
+  const allowed = new Set<number>(parseHighlightedCaptions(source).highlighted.values());
+  const autoGroups = autoHighlight.enabled ? AUTO_HIGHLIGHT_GROUPS[autoHighlight.mode] : [];
+  for (const group of autoGroups) allowed.add(group);
+  return { allowed, fallback: autoGroups.length === 1 ? autoGroups[0] : null };
+}
+
 export function validateCorrectedCaptions(
   source: Caption[],
   corrected: Caption[],
-  allowedHighlightGroups: Set<number>,
+  policy: HighlightGroupPolicy,
 ): { captions: Caption[]; highlighted: Array<[string, number]> } {
   if (!Array.isArray(corrected) || corrected.length !== source.length) {
     throw new Error("Réponse IA invalide : nombre de sous-titres incohérent");
@@ -250,14 +276,28 @@ export function validateCorrectedCaptions(
     throw new Error("Réponse IA invalide : balises de highlight mal formées");
   }
 
-  for (const group of parsed.highlighted.values()) {
-    if (!allowedHighlightGroups.has(group)) {
-      throw new Error(`Réponse IA invalide : groupe de highlight ${group} non autorisé`);
+  // Un groupe hors politique ne fait plus échouer toute la correction (le texte
+  // corrigé serait perdu, et le job auto passerait FAILED) : on le ramène au
+  // groupe du mode auto quand il n'y en a qu'un — c'est presque toujours le
+  // décalage « highlight 1 » → {HL:1} — sinon on retire ce highlight.
+  const highlighted: Array<[string, number]> = [];
+  let remapped = 0;
+  let dropped = 0;
+  for (const [key, group] of parsed.highlighted) {
+    if (policy.allowed.has(group)) {
+      highlighted.push([key, group]);
+    } else if (policy.fallback !== null) {
+      highlighted.push([key, policy.fallback]);
+      remapped += 1;
+    } else {
+      dropped += 1;
     }
   }
+  if (remapped > 0 || dropped > 0) {
+    console.warn(
+      `[captionCorrector] highlights hors groupes autorisés : ${remapped} ramené(s) au groupe ${policy.fallback}, ${dropped} retiré(s)`,
+    );
+  }
 
-  return {
-    captions: parsed.captions,
-    highlighted: Array.from(parsed.highlighted.entries()),
-  };
+  return { captions: parsed.captions, highlighted };
 }

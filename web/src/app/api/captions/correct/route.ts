@@ -7,7 +7,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireUser } from "@/lib/api/requireAuth";
 import { hasTool, TOOLS } from "@/lib/permissions";
-import { parseHighlightedCaptions, type Caption } from "@/lib/srt";
+import type { Caption } from "@/lib/srt";
 import { normalizeCaptionAutoHighlight } from "@/lib/captionPrompt";
 import {
   CaptionPromptStorageUnavailableError,
@@ -15,10 +15,10 @@ import {
   getCaptionPromptStorageMessage,
 } from "@/lib/captionPromptStore";
 import {
-  AUTO_HIGHLIGHT_GROUPS,
   correctWithClaude,
   correctWithGPT,
   isCaption,
+  resolveHighlightGroupPolicy,
   validateCorrectedCaptions,
 } from "@/lib/captionCorrector";
 
@@ -92,15 +92,7 @@ export async function POST(req: NextRequest) {
       end: caption.end,
       text: caption.text,
     }));
-    const existingHighlights = new Set<number>(
-      Array.from(parseHighlightedCaptions(sourceCaptions).highlighted.values()),
-    );
-    const allowedHighlightGroups = new Set(existingHighlights);
-    if (autoHighlight.enabled) {
-      for (const group of AUTO_HIGHLIGHT_GROUPS[autoHighlight.mode]) {
-        allowedHighlightGroups.add(group);
-      }
-    }
+    const highlightPolicy = resolveHighlightGroupPolicy(sourceCaptions, autoHighlight);
 
     const corrected =
       model === "claude"
@@ -108,7 +100,7 @@ export async function POST(req: NextRequest) {
         : await correctWithGPT(sourceCaptions, storedPrompt.prompt, autoHighlight);
 
     return NextResponse.json(
-      validateCorrectedCaptions(sourceCaptions, corrected, allowedHighlightGroups),
+      validateCorrectedCaptions(sourceCaptions, corrected, highlightPolicy),
     );
   } catch (err) {
     console.error("[captions/correct]", err);
