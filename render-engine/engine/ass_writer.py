@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .fonts import resolve_font_path
 from .layout import PositionedLine, SubtitleBlock
-from .libass_metrics import LibassFace, load_libass_face
+from .libass_metrics import LibassFace, font_codepoints, load_libass_face
 from .models import BACKGROUND_REFERENCE_HEIGHT, RenderConfig, StyleConfig
 from .probe import VideoInfo
 
@@ -110,6 +112,83 @@ def _escape_ass_text(text: str) -> str:
     return text
 
 
+# ── Glyphes absents d'une police de highlight ────────────────────────────────
+# Les polices d'accent (manuscrites, display) n'ont souvent ni « ² » ni « ³ »
+# ni « € ». libass prend alors le caractère dans une police système, mais à la
+# taille du highlight — souvent bien plus grande que la base pour compenser le
+# petit œil des scripts : « m² » sort avec un 2 énorme. On rend chaque
+# caractère absent dans la police et à la taille de la base (là où libass
+# n'a pas le glyphe non plus, il retombe comme pour un mot de base), en gardant
+# la couleur et les effets du highlight.
+
+
+@dataclass(frozen=True)
+class GlyphFallback:
+    covered: dict[str, frozenset[int]]  # style ASS → code points de sa police
+    enter: str                          # tags qui passent à la police de base
+    leave: dict[str, str]               # style ASS → tags qui reviennent à sa police
+
+
+def _font_tags(font: str, size: int, bold: bool, italic: bool) -> str:
+    return rf"\fn{font}\fs{size}\b{int(bold)}\i{int(italic)}"
+
+
+def _missing_glyph(char: str, covered: frozenset[int]) -> bool:
+    return not char.isspace() and ord(char) not in covered
+
+
+def _hl_text(text: str, style_name: str, glyphs: GlyphFallback | None) -> str:
+    """Texte échappé d'un mot surligné ; chaque suite de caractères absents de
+    la police du style passe à la police de base le temps de la suite."""
+    covered = glyphs.covered.get(style_name) if glyphs else None
+    if covered is None:
+        return _escape_ass_text(text)
+    out: list[str] = []
+    in_fallback = False
+    for char in text:
+        missing = _missing_glyph(char, covered)
+        if missing != in_fallback:
+            out.append("{" + (glyphs.enter if missing else glyphs.leave[style_name]) + "}")
+            in_fallback = missing
+        out.append(_escape_ass_text(char))
+    if in_fallback:
+        out.append("{" + glyphs.leave[style_name] + "}")
+    return "".join(out)
+
+
+def _hl_char_tag(char: str, style_name: str, glyphs: GlyphFallback | None) -> str:
+    """Tags à ajouter devant un caractère isolé (reveal lettre à lettre, où
+    chaque lettre repart d'un \\r)."""
+    covered = glyphs.covered.get(style_name) if glyphs else None
+    if covered is None or not _missing_glyph(char, covered):
+        return ""
+    return glyphs.enter
+
+
+def _build_glyph_fallback(
+    fonts_dir: str | Path | None,
+    base: tuple[str, int, bool, bool],
+    highlights: dict[str, tuple[str, int, bool, bool]],
+) -> GlyphFallback | None:
+    """`base` / `highlights[style]` = (font, size, bold, italic) tels qu'écrits
+    dans les Styles. Un style dont la police est introuvable ou illisible est
+    laissé tel quel (comportement d'avant)."""
+    if fonts_dir is None:
+        return None
+    covered: dict[str, frozenset[int]] = {}
+    leave: dict[str, str] = {}
+    for style_name, (font, size, bold, italic) in highlights.items():
+        path = resolve_font_path(font, fonts_dir)
+        codepoints = font_codepoints(str(path)) if path is not None else None
+        if codepoints is None:
+            continue
+        covered[style_name] = codepoints
+        leave[style_name] = _font_tags(font, size, bold, italic)
+    if not covered:
+        return None
+    return GlyphFallback(covered=covered, enter=_font_tags(*base), leave=leave)
+
+
 def _clean_keyword(word: str) -> str:
     return re.sub(r"[^\wÀ-ÿ]", "", word.lower())
 
@@ -163,7 +242,7 @@ def _apply_transform(word: str, text_transform: str, strip_punct: bool = False) 
     return word
 
 
-def _base_words_text(words, config: RenderConfig, layer: int | None = None) -> str:
+def _base_words_text(words, config: RenderConfig, layer: int | None = None, glyphs: GlyphFallback | None = None) -> str:
     """Build the inline ASS text for one line.
     \\r switches style only — never includes \\an as that is a line-level tag
     and repeating it inline causes libass to jump back to the anchor position.
@@ -183,7 +262,7 @@ def _base_words_text(words, config: RenderConfig, layer: int | None = None) -> s
             hl_effects = _eff(hl_style)
             text = _apply_transform(w.word, hl_style.text_transform)
             parts.append(
-                rf"{{\r{style_name}{hl_effects}}}" + _escape_ass_text(text)
+                rf"{{\r{style_name}{hl_effects}}}" + _hl_text(text, style_name, glyphs)
                 + rf"{{\r{base_effects}}}"
             )
         else:
@@ -192,7 +271,7 @@ def _base_words_text(words, config: RenderConfig, layer: int | None = None) -> s
     return " ".join(parts)
 
 
-def _base_words_text_appear(words, visible_up_to: int, config: RenderConfig, fade_in: bool = False, layer: int | None = None) -> str:
+def _base_words_text_appear(words, visible_up_to: int, config: RenderConfig, fade_in: bool = False, layer: int | None = None, glyphs: GlyphFallback | None = None) -> str:
     """Like _base_words_text but future words are fully transparent.
     Invisible words keep their real style so the line-box height is stable on
     every frame — otherwise a highlight word (different font size) would make
@@ -221,7 +300,7 @@ def _base_words_text_appear(words, visible_up_to: int, config: RenderConfig, fad
                 hl_effects = _eff(hl_style)
                 text = _apply_transform(w.word, hl_style.text_transform)
                 parts.append(
-                    rf"{{\r{style_name}{hl_effects}\1a&HFF&\3a&HFF&\4a&HFF&}}" + _escape_ass_text(text)
+                    rf"{{\r{style_name}{hl_effects}\1a&HFF&\3a&HFF&\4a&HFF&}}" + _hl_text(text, style_name, glyphs)
                     + rf"{{\r{base_effects}}}"
                 )
             else:
@@ -243,7 +322,7 @@ def _base_words_text_appear(words, visible_up_to: int, config: RenderConfig, fad
                 fade_tag = rf"\1a&HFF&\3a&HFF&\t(0,60,\1a&H00&\3a{a3})"
                 text = _apply_transform(w.word, hl_style.text_transform)
                 parts.append(
-                    rf"{{\r{style_name}{hl_effects}{fade_tag}}}" + _escape_ass_text(text)
+                    rf"{{\r{style_name}{hl_effects}{fade_tag}}}" + _hl_text(text, style_name, glyphs)
                     + rf"{{\r{base_effects}}}"
                 )
             else:
@@ -260,7 +339,7 @@ def _base_words_text_appear(words, visible_up_to: int, config: RenderConfig, fad
                 hl_effects = _eff(hl_style)
                 text = _apply_transform(w.word, hl_style.text_transform)
                 parts.append(
-                    rf"{{\r{style_name}{hl_effects}}}" + _escape_ass_text(text)
+                    rf"{{\r{style_name}{hl_effects}}}" + _hl_text(text, style_name, glyphs)
                     + rf"{{\r{base_effects}}}"
                 )
             else:
@@ -377,6 +456,7 @@ def _animated_line_text(
     config: RenderConfig,
     preset: str,
     layer: int | None = None,
+    glyphs: GlyphFallback | None = None,
 ) -> str:
     """Build inline ASS text for one line in 'reveal' (letter-by-letter) mode.
 
@@ -444,7 +524,8 @@ def _animated_line_text(
 
                 if hl_group is not None:
                     alpha = _alpha_tag(delay_ms, eff_hl_s, 1)
-                    seg = rf"{{\r{style_name}{hl_effect_tags}{alpha}}}{char_escaped}"
+                    fallback = _hl_char_tag(char, style_name, glyphs)
+                    seg = rf"{{\r{style_name}{hl_effect_tags}{fallback}{alpha}}}{char_escaped}"
                     if ci == n - 1:
                         seg += rf"{{\r{base_effects}}}"
                     out.append(seg)
@@ -455,7 +536,7 @@ def _animated_line_text(
             # ── Word-by-word fade (appear) ────────────────────────────────────
             if hl_group is not None:
                 alpha = _alpha_tag(word_delay_ms, eff_hl_s, fade_dur_ms)
-                word_text = _escape_ass_text(_apply_transform(word.word, hl_style.text_transform))
+                word_text = _hl_text(_apply_transform(word.word, hl_style.text_transform), style_name, glyphs)
                 out.append(
                     rf"{{\r{style_name}{hl_effect_tags}{alpha}}}{word_text}"
                     rf"{{\r{base_effects}}}"
@@ -475,6 +556,7 @@ def _write_word_pop_events(
     use_two_layers: bool,
     layers_to_emit: list[int],
     layer_base: int = 0,
+    glyphs: GlyphFallback | None = None,
 ) -> None:
     """Word-pop: exactly ONE word visible at any given time, no fade.
     Each word gets its own Dialogue event that lasts until the next word starts.
@@ -510,7 +592,7 @@ def _write_word_pop_events(
                 hl_style = _hl_style_with_shadow(hl_style, config.base_style)
                 eff_s = _style_for_layer(hl_style, lyr) if use_two_layers else hl_style
                 etags = _style_effect_tags(eff_s)
-                wtext = _escape_ass_text(_apply_transform(word.word, hl_style.text_transform))
+                wtext = _hl_text(_apply_transform(word.word, hl_style.text_transform), sname, glyphs)
                 tag = rf"\an8\pos({line.center_x},{line.y}){etags}"
                 content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},{sname},,0,0,0,,{{{tag}}}{wtext}")
             else:
@@ -594,7 +676,7 @@ def _compute_step_pairs(
     return pairs
 
 
-def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: RenderConfig, block_end_cs: int, use_two_layers: bool = False, layers_to_emit: list[int] | None = None, layer_base: int = 0):
+def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: RenderConfig, block_end_cs: int, use_two_layers: bool = False, layers_to_emit: list[int] | None = None, layer_base: int = 0, glyphs: GlyphFallback | None = None):
     """Word-pop appear — same multi-line structure as reveal mode.
     Supports two-layer rendering (layers_to_emit=[0,1]) so that shadow-blur
     halo (Layer 0) and glow (Layer 1) are emitted as separate Dialogue events,
@@ -624,11 +706,11 @@ def _write_appear_base_events(content: list[str], block: SubtitleBlock, config: 
                 if not line.words:
                     continue
                 if li < cur_li:
-                    text = _base_words_text(line.words, config, layer=lyr_key)
+                    text = _base_words_text(line.words, config, layer=lyr_key, glyphs=glyphs)
                 elif li == cur_li:
-                    text = _base_words_text_appear(line.words, cur_wi, config, fade_in=True, layer=lyr_key)
+                    text = _base_words_text_appear(line.words, cur_wi, config, fade_in=True, layer=lyr_key, glyphs=glyphs)
                 else:
-                    text = _base_words_text_appear(line.words, -1, config, layer=lyr_key)
+                    text = _base_words_text_appear(line.words, -1, config, layer=lyr_key, glyphs=glyphs)
                 tag = _animation_tag("appear", line.center_x, line.y, eff_base, align=8)
                 content.append(f"Dialogue: {lyr + layer_base},{ev_start},{ev_end},Base,,0,0,0,,{{{tag}}}{text}")
 
@@ -882,6 +964,17 @@ def write_ass_file(
     content.append("[Events]")
     content.append("Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text")
 
+    # Caractères absents d'une police de highlight (« ² » d'un script…) :
+    # rendus dans la police et à la taille de la base, cf. GlyphFallback.
+    hl_fonts: dict[str, tuple[str, int, bool, bool]] = {
+        "Highlight": (hl_font, highlight_size, config.highlight_style.bold, config.highlight_style.italic),
+    }
+    if config.highlight_style2 is not None:
+        hl_fonts["Highlight2"] = (hl2_font, hl2_size, hl2.bold, hl2.italic)
+    glyphs = _build_glyph_fallback(
+        fonts_dir, (base_font, base_size, base_style.bold, base_style.italic), hl_fonts,
+    )
+
     # Strip trailing punctuation from displayed words if requested.
     # Width measurement in layout.py is already done at this point, so the tiny
     # visual difference from removing a trailing period is acceptable.
@@ -975,13 +1068,13 @@ def write_ass_file(
 
         if word_pop:
             # ── Word-pop: one word visible at a time, instant switch ──────────
-            _write_word_pop_events(content, effective_block, config, use_two_layers, layers_to_emit, layer_base)
+            _write_word_pop_events(content, effective_block, config, use_two_layers, layers_to_emit, layer_base, glyphs)
         elif animated:
             if preset == "appear":
                 # ── Appear: one Dialogue per line per word-step ───────────────
                 # Per-step events allow static \4a masking for future words so
                 # libass \t(\4a) issues are bypassed entirely.
-                _write_appear_base_events(content, effective_block, config, block_end_cs, use_two_layers, layers_to_emit, layer_base)
+                _write_appear_base_events(content, effective_block, config, block_end_cs, use_two_layers, layers_to_emit, layer_base, glyphs)
             else:
                 # ── Reveal: letter-by-letter via \t() in one Dialogue per line ─
                 center_x = video_info.width // 2
@@ -993,7 +1086,7 @@ def write_ass_file(
                             continue
                         effect_tags = _style_effect_tags(eff_base)
                         tag = rf"\an8\pos({center_x},{line.y}){effect_tags}"
-                        text = _animated_line_text(line.words, block.start, config, preset, layer=lyr_key)
+                        text = _animated_line_text(line.words, block.start, config, preset, layer=lyr_key, glyphs=glyphs)
                         content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{{{tag}}}{text}")
         else:
             # ── Static (none) — one event per line ───────────────────────────
@@ -1001,7 +1094,7 @@ def write_ass_file(
                 lyr_key = lyr if use_two_layers else None
                 eff_base = _style_for_layer(config.base_style, lyr) if use_two_layers else config.base_style
                 for line in effective_block.lines:
-                    text = _base_words_text(line.words, config, layer=lyr_key)
+                    text = _base_words_text(line.words, config, layer=lyr_key, glyphs=glyphs)
                     tag = _animation_tag(preset, line.center_x, line.y, eff_base, align=8)
                     content.append(f"Dialogue: {lyr + layer_base},{block_start},{block_end},Base,,0,0,0,,{{{tag}}}{text}")
 

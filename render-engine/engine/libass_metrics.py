@@ -46,6 +46,83 @@ _FALLBACK_HEIGHT_PER_EM = 1.25
 _FALLBACK_ASCENT_SHARE = 0.8
 
 
+def _sfnt_tables(data: bytes) -> dict[bytes, int]:
+    """Table tag → offset of an sfnt file (TrueType / OpenType)."""
+    base = 0
+    if data[:4] == b"ttcf":  # collection: first font, as PIL does by default
+        base = struct.unpack(">I", data[12:16])[0]
+    num_tables = struct.unpack(">H", data[base + 4:base + 6])[0]
+    tables: dict[bytes, int] = {}
+    for i in range(num_tables):
+        rec = base + 12 + 16 * i
+        tag, _checksum, offset, _length = struct.unpack(">4sIII", data[rec:rec + 16])
+        tables[tag] = offset
+    return tables
+
+
+def _cmap_format4(data: bytes, sub: int, out: set[int]) -> None:
+    seg_x2 = struct.unpack(">H", data[sub + 6:sub + 8])[0]
+    ends = sub + 14
+    starts = ends + seg_x2 + 2  # + reservedPad
+    deltas = starts + seg_x2
+    range_offsets = deltas + seg_x2
+    for i in range(seg_x2 // 2):
+        end = struct.unpack(">H", data[ends + 2 * i:ends + 2 * i + 2])[0]
+        start = struct.unpack(">H", data[starts + 2 * i:starts + 2 * i + 2])[0]
+        delta = struct.unpack(">H", data[deltas + 2 * i:deltas + 2 * i + 2])[0]
+        ro_pos = range_offsets + 2 * i
+        ro = struct.unpack(">H", data[ro_pos:ro_pos + 2])[0]
+        for code in range(start, min(end, 0xFFFE) + 1):
+            if ro == 0:
+                glyph = (code + delta) & 0xFFFF
+            else:
+                at = ro_pos + ro + 2 * (code - start)
+                glyph = struct.unpack(">H", data[at:at + 2])[0]
+                if glyph:
+                    glyph = (glyph + delta) & 0xFFFF
+            if glyph:
+                out.add(code)
+
+
+def _cmap_format12(data: bytes, sub: int, out: set[int]) -> None:
+    n_groups = struct.unpack(">I", data[sub + 12:sub + 16])[0]
+    for g in range(n_groups):
+        rec = sub + 16 + 12 * g
+        start, end, start_glyph = struct.unpack(">III", data[rec:rec + 12])
+        # Glyph 0 is .notdef: a group starting on it does not cover its first code.
+        out.update(range(start + (1 if start_glyph == 0 else 0), end + 1))
+
+
+@lru_cache(maxsize=64)
+def font_codepoints(font_path: str) -> frozenset[int] | None:
+    """Unicode code points the font has a glyph for (cmap formats 4 and 12, the
+    Unicode subtables). ``None`` if the file cannot be read: callers then make
+    no assumption about the font's coverage."""
+    try:
+        data = Path(font_path).read_bytes()
+        cmap = _sfnt_tables(data)[b"cmap"]
+        num = struct.unpack(">H", data[cmap + 2:cmap + 4])[0]
+        out: set[int] = set()
+        parsed = False
+        for i in range(num):
+            rec = cmap + 4 + 8 * i
+            platform, encoding, offset = struct.unpack(">HHI", data[rec:rec + 8])
+            if not (platform == 0 or (platform == 3 and encoding in (1, 10))):
+                continue
+            sub = cmap + offset
+            fmt = struct.unpack(">H", data[sub:sub + 2])[0]
+            if fmt == 4:
+                _cmap_format4(data, sub, out)
+                parsed = True
+            elif fmt == 12:
+                _cmap_format12(data, sub, out)
+                parsed = True
+        return frozenset(out) if parsed else None
+    except (OSError, KeyError, struct.error, IndexError) as exc:
+        logger.warning("[libass_metrics] unreadable cmap %s: %s", font_path, exc)
+    return None
+
+
 @lru_cache(maxsize=128)
 def font_vertical_metrics(font_path: str) -> tuple[int, int, int] | None:
     """(unitsPerEm, ascent, descent) in font units, by libass's rule
@@ -53,15 +130,7 @@ def font_vertical_metrics(font_path: str) -> tuple[int, int, int] | None:
     non-zero, otherwise hhea. ``None`` if the file cannot be read."""
     try:
         data = Path(font_path).read_bytes()
-        base = 0
-        if data[:4] == b"ttcf":  # collection: first font, as PIL does by default
-            base = struct.unpack(">I", data[12:16])[0]
-        num_tables = struct.unpack(">H", data[base + 4:base + 6])[0]
-        tables: dict[bytes, int] = {}
-        for i in range(num_tables):
-            rec = base + 12 + 16 * i
-            tag, _checksum, offset, _length = struct.unpack(">4sIII", data[rec:rec + 16])
-            tables[tag] = offset
+        tables = _sfnt_tables(data)
 
         head = tables[b"head"]
         upm = struct.unpack(">H", data[head + 18:head + 20])[0]

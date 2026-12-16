@@ -175,6 +175,7 @@ Applied after anchor positioning as a fraction of video height. Positive = down,
 | Letter spacing not applied | `spacing` field not set in `StyleConfig` | Passed as `Spacing` in `_style_line()` |
 | Colors wrong (orange becomes blue) | BGR vs RGB confusion | Use `_hex_to_ass_tag_color()` — never hand-write inline hex |
 | Alpha appears fully opaque or transparent | Alpha inversion not applied | Use `_alpha_to_ass(opacity)` — never write raw alpha hex |
+| Huge « ² » / « ³ » / « € » in a highlighted word | Highlight font has no glyph → libass falls back to a system font at the highlight size | `GlyphFallback` in `ass_writer.py`: missing chars of highlighted words get inline `\fn<base>\fs<base size>\b\i`, then the highlight font back. Coverage read by `libass_metrics.font_codepoints()` (cmap 4/12). Needs `fonts_dir`; highlighted text must go through `_hl_text` / `_hl_char_tag`, never raw `_escape_ass_text` |
 
 ## Diagnostic Approach
 
