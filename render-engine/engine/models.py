@@ -99,6 +99,18 @@ class BackgroundConfig(BaseModel):
     radius: float = Field(default=36.0, ge=0.0, le=300.0)
 
 
+class BrushConfig(BaseModel):
+    """Coup de pinceau (aplat net qui monte un peu vers la droite) derrière chaque mot
+    surligné, comme un surligneur. Désactivé par défaut :
+    le .ass est alors identique, octet pour octet, à celui d'avant l'option."""
+    enabled: bool = False
+    color: str = "#CFE0B6"
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    # Mots concernés : ceux du Highlight 1, ceux du Highlight 2.
+    highlight: bool = True
+    highlight2: bool = True
+
+
 CaptionEngine = Literal["ass"]
 
 
@@ -111,6 +123,7 @@ class RenderConfig(BaseModel):
     animation: AnimationConfig
     block_rules: BlockRules = Field(default_factory=BlockRules)
     background: BackgroundConfig = Field(default_factory=BackgroundConfig)
+    brush: BrushConfig = Field(default_factory=BrushConfig)
     engine: CaptionEngine = "ass"
     # When True, trailing punctuation (.,:!?;) is stripped from each word's
     # displayed text. Block splitting still uses the original text with punctuation.

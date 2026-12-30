@@ -65,6 +65,12 @@ export type CaptionConfigState = {
     background_padding_x: number
     background_padding_y: number
     background_radius: number
+    /** Coup de pinceau (aplat aux bords souples) sous chaque mot surligné, comme un surligneur. */
+    brush_enabled: boolean
+    brush_color: string
+    /** Opacité 0–1. */
+    brush_opacity: number
+    brush_targets: { highlight: boolean; highlight2: boolean }
   }
   animation: 'none' | 'appear' | 'reveal' | 'word_pop'
   animation_enabled: boolean
@@ -90,6 +96,8 @@ export const DEFAULT_CAPTION_CONFIG: CaptionConfigState = {
     outline_targets: { base: true, highlight: true, highlight2: true },
     background_enabled: false, background_color: '#2b2b2b', background_opacity: 0.8,
     background_padding_x: 30, background_padding_y: 20, background_radius: 36,
+    brush_enabled: false, brush_color: '#cfe0b6', brush_opacity: 1,
+    brush_targets: { highlight: true, highlight2: true },
   },
   animation: 'reveal', animation_enabled: true, export_profile: 'balanced', preview_time: 0,
 }
@@ -118,6 +126,10 @@ export function mergeCaptionConfig(config?: Partial<CaptionConfigState> | null):
       outline_targets: {
         ...DEFAULT_CAPTION_CONFIG.effects.outline_targets,
         ...(effects.outline_targets ?? {}),
+      },
+      brush_targets: {
+        ...DEFAULT_CAPTION_CONFIG.effects.brush_targets,
+        ...(effects.brush_targets ?? {}),
       },
     },
     layout: { ...DEFAULT_CAPTION_CONFIG.layout, ...(next.layout ?? {}) },

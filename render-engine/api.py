@@ -185,6 +185,16 @@ def _build_config(cfg: dict[str, Any]) -> RenderConfig:
         "radius": float(effects.get("background_radius", 36.0)),
     }
 
+    # ── Coup de pinceau derrière les mots surlignés (models.BrushConfig) ─────
+    brush_targets = effects.get("brush_targets") or {}  # {highlight, highlight2}
+    brush = {
+        "enabled": _to_bool(effects.get("brush_enabled"), False),
+        "color": effects.get("brush_color", "#CFE0B6"),
+        "opacity": float(effects.get("brush_opacity", 1.0)),
+        "highlight": _to_bool(brush_targets.get("highlight"), True),
+        "highlight2": _to_bool(brush_targets.get("highlight2"), True),
+    }
+
     highlight2_enabled = _to_bool(highlight2.get("enabled"), False)
     highlight_style2 = {
         "font": highlight2.get("font", "Didot"),
@@ -264,6 +274,7 @@ def _build_config(cfg: dict[str, Any]) -> RenderConfig:
         animation={"preset": animation_preset},
         block_rules={"pause_threshold": 0.5, "max_duration": 4.5},
         background=background,
+        brush=brush,
         engine=_resolve_captions_engine(cfg.get("engine")),
     )
 
@@ -1343,6 +1354,10 @@ def default_config():
             "background_padding_x": cfg.background.padding_x,
             "background_padding_y": cfg.background.padding_y,
             "background_radius": cfg.background.radius,
+            "brush_enabled": cfg.brush.enabled,
+            "brush_color": cfg.brush.color,
+            "brush_opacity": cfg.brush.opacity,
+            "brush_targets": {"highlight": cfg.brush.highlight, "highlight2": cfg.brush.highlight2},
         },
         "animation": "reveal",
         "animation_enabled": True,

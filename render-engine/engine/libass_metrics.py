@@ -204,6 +204,18 @@ class LibassFace:
             return -0.75 * em, 0.25 * em
         return top * self.scale, bottom * self.scale
 
+    def body_height(self) -> float:
+        """Height above the baseline of the body of the letters, in video px:
+        the x-height, at most 3/4 of the cap height — in all caps (a caps-only
+        font, or text_transform 'upper') the « x » is as tall as the « H ».
+        Used to sit the brush stroke on the lower part of a word."""
+        try:
+            cap = -self.font.getbbox(_INK_REFERENCE_UPPER, anchor="ls")[1]
+            x_height = cap if self.text_transform == "upper" else -self.font.getbbox("x", anchor="ls")[1]
+        except (TypeError, ValueError):
+            return 0.5 * self.scale * _MEASURE_PX
+        return max(0.0, min(x_height, 0.75 * cap)) * self.scale
+
 
 def load_libass_face(
     font_name: str,
