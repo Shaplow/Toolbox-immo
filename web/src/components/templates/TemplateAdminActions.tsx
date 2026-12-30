@@ -83,6 +83,7 @@ export function TemplateAdminActions({ id }: { id: string }) {
   return (
     <div ref={ref} className="relative" data-menu-open={open ? "true" : undefined}>
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => { setOpen((v) => !v); setConfirming(false); }}
         className="flex items-center justify-center w-8 h-7 rounded-lg border border-gray-200 text-muted-foreground hover:text-foreground hover:border-gray-300 hover:bg-gray-50 transition-colors"
